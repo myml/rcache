@@ -282,14 +282,57 @@ impl Log {
         self.appended_since_sync
     }
 
+    /// Live bytes in the ring. The ring is a true circular buffer, so the
+    /// tail may sit below the head (a record wrapped past the ring end);
+    /// the distance is measured forward from head to tail.
     pub fn used(&self) -> u64 {
-        (self.hdr.tail - self.hdr.head) % self.hdr.log_len.max(1)
+        let ring = self.hdr.log_len.max(1);
+        if self.hdr.tail >= self.hdr.head {
+            self.hdr.tail - self.hdr.head
+        } else {
+            ring - self.hdr.head + self.hdr.tail
+        }
     }
 
     /// Will a record of `data_len` payload bytes fit?
+    ///
+    /// Strictly below the ring length: a record that ended the ring exactly
+    /// at the head would leave `tail == head`, a state the ring cannot tell
+    /// apart from empty, and every record would become invisible.
     pub fn can_fit(&self, data_len: u64) -> bool {
         let need = REC_HDR as u64 + round_up(data_len, SECTOR);
-        need + self.used() <= self.hdr.log_len
+        need + self.used() < self.hdr.log_len
+    }
+
+    /// Read `buf` from ring offset `pos`. A buffer that crosses the ring end
+    /// is served as two reads: records are allowed to straddle the wrap
+    /// point, which is what makes the ring a true circular buffer.
+    fn read_ring(&self, buf: &mut [u8], pos: u64) -> std::io::Result<()> {
+        let ring = self.hdr.log_len;
+        if pos + buf.len() as u64 <= ring {
+            self.file.read_exact_at(buf, self.hdr.log_off + pos)
+        } else {
+            let first = (ring - pos) as usize;
+            self.file
+                .read_exact_at(&mut buf[..first], self.hdr.log_off + pos)?;
+            self.file
+                .read_exact_at(&mut buf[first..], self.hdr.log_off)?;
+            Ok(())
+        }
+    }
+
+    /// Write `buf` at ring offset `pos`, splitting at the ring end.
+    fn write_ring(&mut self, buf: &[u8], pos: u64) -> std::io::Result<()> {
+        let ring = self.hdr.log_len;
+        if pos + buf.len() as u64 <= ring {
+            self.file.write_all_at(buf, self.hdr.log_off + pos)
+        } else {
+            let first = (ring - pos) as usize;
+            self.file
+                .write_all_at(&buf[..first], self.hdr.log_off + pos)?;
+            self.file.write_all_at(&buf[first..], self.hdr.log_off)?;
+            Ok(())
+        }
     }
 
     /// Append one record and return its version and ring offset.
@@ -316,21 +359,13 @@ impl Log {
         rec[..REC_HDR].copy_from_slice(&h);
         rec[REC_HDR..REC_HDR + data.len()].copy_from_slice(data);
 
-        // A record must live entirely inside the ring: if it would wrap past
-        // the end, skip the tail forward to the start instead. `scan()` stops
-        // at a record that crosses the end, so wrapping the bytes themselves
-        // would lose the record.
-        let mut pos = self.hdr.tail;
-        if pos + rec.len() as u64 > self.hdr.log_len {
-            let gap = self.hdr.log_len - pos;
-            if self.used() + gap + rec.len() as u64 > self.hdr.log_len {
-                anyhow::bail!("journal full (no room after ring wrap)");
-            }
-            pos = 0;
-            self.hdr.tail = 0;
-            self.hdr.head = 0;
-        }
-        self.file.write_all_at(&rec, self.hdr.log_off + pos)?;
+        // The ring is circular: a record that does not fit before the ring
+        // end simply straddles it (write_ring splits the IO in two). Older
+        // versions skipped the tail to the ring start instead, which moved
+        // `head` and made live records behind it invisible to scan() -- they
+        // were then dropped by the next flush without reaching the origin.
+        let pos = self.hdr.tail;
+        self.write_ring(&rec, pos)?;
         self.hdr.tail = (pos + rec.len() as u64) % self.hdr.log_len;
         self.hdr.next_version += 1;
         self.appended_since_sync += 1;
@@ -351,16 +386,16 @@ impl Log {
     }
 
     /// Read the payload of a record found at `pos` (0 <= pos < log_len).
+    /// The record may straddle the ring end; the reads split there.
     pub fn read_record(&self, pos: u64) -> anyhow::Result<Option<(RecHdr, Vec<u8>)>> {
         let mut h = [0u8; REC_HDR];
-        self.file.read_exact_at(&mut h, self.hdr.log_off + pos)?;
+        self.read_ring(&mut h, pos)?;
         let hdr = RecHdr::decode(&h);
         if hdr.len == 0 || hdr.len as u64 > self.hdr.log_len {
             return Ok(None);
         }
         let mut data = vec![0u8; hdr.len as usize];
-        self.file
-            .read_exact_at(&mut data, self.hdr.log_off + pos + REC_HDR as u64)?;
+        self.read_ring(&mut data, (pos + REC_HDR as u64) % self.hdr.log_len)?;
         if crc32fast::hash(&data) != hdr.crc {
             return Ok(None);
         }
@@ -368,19 +403,25 @@ impl Log {
     }
 
     /// Iterate all live records, returning their log offset and header.
+    ///
+    /// The walk is circular: it starts at `head`, follows records forward
+    /// (wrapping past the ring end when one straddles it) and stops at
+    /// `tail`. Records that straddle the end are reported at their start
+    /// offset; readers split them there.
     pub fn scan(&self) -> anyhow::Result<Vec<(u64, RecHdr)>> {
         let mut out = Vec::new();
         let mut pos = self.hdr.head;
         let mut walked = 0u64;
         while pos != self.hdr.tail && walked < self.hdr.log_len {
             let mut h = [0u8; REC_HDR];
-            self.file.read_exact_at(&mut h, self.hdr.log_off + pos)?;
+            self.read_ring(&mut h, pos)?;
             let hdr = RecHdr::decode(&h);
             if hdr.len == 0 || hdr.flags != 1 {
                 break;
             }
             let total = hdr.total_len();
-            if pos + total > self.hdr.log_len || walked + total > self.hdr.log_len {
+            if walked + total > self.hdr.log_len {
+                // Accounting divergence: stop rather than walk forever.
                 break;
             }
             out.push((pos, hdr));
@@ -413,7 +454,7 @@ impl Log {
         let mut taken = 0usize;
         while taken < n_records && walked < live {
             let mut h = [0u8; REC_HDR];
-            self.file.read_exact_at(&mut h, self.hdr.log_off + pos)?;
+            self.read_ring(&mut h, pos)?;
             let hdr = RecHdr::decode(&h);
             if hdr.len == 0 || hdr.flags != 1 {
                 break;
@@ -515,6 +556,80 @@ mod tests {
         l.append(0, &[7u8; 4096]).unwrap();
         let recs = l.scan().unwrap();
         assert_eq!(recs.len(), 1);
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// A record that straddles the ring end must be fully visible to scan()
+    /// and readable via read_record(), before and after a reopen.
+    #[test]
+    fn straddling_record_survives_scan_and_reopen() {
+        let p = tmp("straddle", MIN_CACHE_SIZE);
+        let mut l = Log::open(&p, "/dev/null", 1 << 20).unwrap();
+        let per = REC_HDR as u64 + 4096;
+
+        // Two records, then reclaim them so there is dead space behind head.
+        l.append(1, &[0x11; 4096]).unwrap();
+        l.append(2, &[0x22; 4096]).unwrap();
+        l.reclaim_records(2).unwrap();
+        assert_eq!(l.hdr.head, 2 * per);
+
+        // Append until a record has to straddle the ring end.
+        let mut blk = 10u64;
+        let straddle_pos = loop {
+            assert!(l.can_fit(4096), "ring filled before straddling");
+            let tail = l.hdr.tail;
+            l.append(blk, &[0x30u8.wrapping_add(blk as u8); 4096])
+                .unwrap();
+            if l.hdr.tail < tail {
+                break tail; // wrapped: the record straddles the end
+            }
+            blk += 1;
+            assert!(blk < 1000, "straddle never happened");
+        };
+
+        // scan() must see every live record including the straddling one.
+        let recs = l.scan().unwrap();
+        let last = recs.last().unwrap();
+        assert_eq!(last.0, straddle_pos);
+        let (h, d) = l.read_record(straddle_pos).unwrap().unwrap();
+        assert_eq!(h.blk, blk);
+        assert!(d.iter().all(|&b| b == 0x30u8.wrapping_add(blk as u8)));
+
+        // A reopen sees the same ring. Production publishes the header
+        // sector after every command (Cache::publish); do the same here --
+        // without it the on-disk header legitimately lags by one batch.
+        l.deferred_header_write().unwrap();
+        let l2 = Log::open(&p, "/dev/null", 1 << 20).unwrap();
+        let recs2 = l2.scan().unwrap();
+        assert_eq!(recs2.len(), recs.len(), "reopen scan differs");
+        assert_eq!(recs2.last().unwrap().0, straddle_pos);
+
+        // Reclaim everything; the ring must end up truly empty.
+        l.reclaim_records(recs.len()).unwrap();
+        assert_eq!(l.used(), 0);
+        assert!(l.scan().unwrap().is_empty());
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// A ring that is as full as it can get must never look empty: `tail`
+    /// landing exactly on `head` is the ambiguous full/empty state the ring
+    /// must not enter.
+    #[test]
+    fn full_ring_is_not_reported_as_empty() {
+        let p = tmp("fullring", MIN_CACHE_SIZE);
+        let mut l = Log::open(&p, "/dev/null", 1 << 20).unwrap();
+        let mut n = 0u64;
+        while l.can_fit(4096) {
+            l.append(n, &[0xEE; 4096]).unwrap();
+            n += 1;
+        }
+        assert!(n > 0);
+        assert!(l.used() > 0, "full ring reported as empty");
+        assert_eq!(l.scan().unwrap().len(), n as usize);
+        assert!(
+            l.append(999, &[0x00; 4096]).is_err(),
+            "append into full ring"
+        );
         std::fs::remove_file(&p).ok();
     }
 

@@ -1013,3 +1013,91 @@ mod tests {
         assert_eq!(c.index_len(), 0);
     }
 }
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::*;
+
+    /// Regression: a record that does not fit before the ring end must wrap
+    /// around the ring without making the live records behind it invisible.
+    ///
+    /// The old implementation jumped the tail to the ring start and reset
+    /// `head` to 0. `scan()` then stopped at the new tail, so live records
+    /// that had not been written back yet disappeared from the journal: the
+    /// next `flush()` reset the ring and dropped them without the origin
+    /// ever seeing the data.
+    #[test]
+    fn ring_wrap_keeps_live_data() {
+        let dir = std::env::temp_dir().join(format!("rcache-wrap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let origin = dir.join("origin.img");
+        std::fs::File::create(&origin)
+            .unwrap()
+            .set_len(64 << 20)
+            .unwrap();
+        let cache_path = dir.join("cache.img");
+        std::fs::File::create(&cache_path)
+            .unwrap()
+            .set_len(crate::log::MIN_CACHE_SIZE)
+            .unwrap();
+
+        let mut c = Cache::open(&cache_path, &origin).unwrap();
+        let log_len = c.log.hdr.log_len;
+        let per = crate::log::REC_HDR as u64 + BLOCK;
+        let fits = (log_len as usize) / per as usize;
+
+        // 3/4 of the ring as live records, distinct blocks.
+        for i in 0..(fits * 3 / 4) {
+            c.write_block(i as u64, &[(i as u8) ^ 0x5A; BLOCK as usize])
+                .unwrap();
+        }
+        // Reclaim half so head advances well past one record size while
+        // live records remain behind it.
+        c.write_back_step(fits / 2).unwrap();
+        assert!(c.log.hdr.head >= per);
+
+        // Write until a record straddles the ring end.
+        let live_before = fits * 3 / 4;
+        let mut wrapped = false;
+        for i in 0..fits {
+            let tail_before = c.log.hdr.tail;
+            c.write_block(100_000 + i as u64, &[0xC3; BLOCK as usize])
+                .unwrap();
+            if c.log.hdr.tail < tail_before && tail_before + per > log_len {
+                wrapped = true;
+                break;
+            }
+        }
+        assert!(wrapped, "ring wrap was never triggered");
+
+        // Accounting must stay exact across the wrap.
+        let recs = c.log.scan().unwrap();
+        let bytes: u64 = recs.iter().map(|(_, h)| h.total_len()).sum();
+        assert_eq!(bytes, c.log.used(), "scan bytes != used after wrap");
+
+        // Everything written so far must still be readable from the journal.
+        for i in 0..live_before {
+            let mut buf = vec![0u8; BLOCK as usize];
+            c.read_block(i as u64, &mut buf)
+                .unwrap_or_else(|e| panic!("block {i} unreadable after wrap: {e}"));
+            assert_eq!(buf[0], (i as u8) ^ 0x5A, "block {i} wrong after wrap");
+        }
+
+        // And a full drain must put every live block on the origin: this is
+        // what a crash-free shutdown promises.
+        c.flush().unwrap();
+        for i in 0..live_before {
+            let mut ob = vec![0u8; BLOCK as usize];
+            std::fs::File::open(&origin)
+                .unwrap()
+                .read_exact_at(&mut ob, i as u64 * BLOCK)
+                .unwrap();
+            assert_eq!(
+                ob[0],
+                (i as u8) ^ 0x5A,
+                "block {i} never reached the origin (lost at the ring wrap)"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

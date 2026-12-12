@@ -783,6 +783,7 @@ fn wait_for_space(cache: &Mutex<Cache>, stats: &Stats, wake: &SpaceSignal, max_p
     let mut waited = false;
     let mut asked = wake.0.lock().unwrap_or_else(|p| p.into_inner());
     let mut rounds = 0u32;
+    let mut drain_failures = 0u32;
     loop {
         let pct = {
             let c = cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -814,10 +815,26 @@ fn wait_for_space(cache: &Mutex<Cache>, stats: &Stats, wake: &SpaceSignal, max_p
             // writer: this caller cannot make progress otherwise. Still
             // bounded, so other queue threads are not starved.
             let deadline = std::time::Instant::now() + MAX_STEP_TIME * 4;
-            let _ = c
+            let result = c
                 .sync()
                 .and_then(|()| c.write_back_step_within(256, Some(deadline)));
             drop(c);
+            if let Err(e) = result {
+                // The origin is not accepting write-backs (dead disk, full
+                // media, ...). Without a backoff this loop would spin here,
+                // hammering a failing device and the cache lock with no
+                // possible progress. Sleep instead; the journal stays full
+                // and the writer keeps retrying with growing patience.
+                drain_failures += 1;
+                log::warn!(
+                    "journal-full drain failed (origin not accepting writes): {e:#}; backing off"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(
+                    100u64 * drain_failures.min(10) as u64,
+                ));
+            } else {
+                drain_failures = 0;
+            }
             continue;
         }
 

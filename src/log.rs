@@ -206,6 +206,20 @@ impl Log {
                     size
                 );
             }
+            // No decodable header. The only safe case left is a freshly
+            // allocated file (e.g. `fallocate -l 64G ...`), whose first
+            // sector is all zeros. Anything else is a journal this build
+            // cannot read -- from another tool, or with a damaged header --
+            // and formatting would silently orphan every record in it, so
+            // refuse instead.
+            if !first.iter().all(|&b| b == 0) {
+                anyhow::bail!(
+                    "{} has no valid rcache header and is not an empty file; refusing to \
+                     reformat (that would orphan the journal contents). If this really is a \
+                     fresh cache, delete it or zero the first sector.",
+                    path.display()
+                );
+            }
         }
 
         // Fresh format: the whole file minus one sector is the log ring.
@@ -517,6 +531,41 @@ mod tests {
         assert_eq!(l.hdr.tail, 0);
         // A different origin size must be rejected.
         assert!(Log::open(&p, "/dev/null", 2 << 20).is_err());
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// A non-empty file whose first sector is neither a valid header nor
+    /// empty is a journal this build cannot read -- formatting it would
+    /// silently orphan every record inside. Only a fresh (zeroed) first
+    /// sector, e.g. from `fallocate`, may be formatted.
+    #[test]
+    fn open_refuses_to_reformat_unknown_content() {
+        let p = tmp("refuse", MIN_CACHE_SIZE);
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.write_all(&[0xA5; SECTOR as usize]).unwrap();
+            f.flush().unwrap();
+        }
+        let err = match Log::open(&p, "/dev/null", 1 << 20) {
+            Ok(_) => panic!("open succeeded on an unreadable journal"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("refusing to reformat"),
+            "unexpected error: {err}"
+        );
+
+        // Zeroing the first sector makes it a fresh cache again.
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.write_all(&[0u8; SECTOR as usize]).unwrap();
+            f.flush().unwrap();
+        }
+        let l = Log::open(&p, "/dev/null", 1 << 20).unwrap();
+        assert_eq!(l.hdr.head, 0);
+        assert_eq!(l.hdr.tail, 0);
         std::fs::remove_file(&p).ok();
     }
 

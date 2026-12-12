@@ -341,7 +341,19 @@ rcache status --id 0
 ```
 
 unit 名为 `rcache@<name>`，读取 `/etc/rcache/<name>.toml`，因此可以并行跑多个设备。
-unit 里带了基本的加固（`ProtectSystem=strict`、`NoNewPrivileges`、只放行 ublk 设备）。
+unit 里带了基本的加固（`ProtectSystem=strict`、`NoNewPrivileges`、`PrivateTmp`）。
+几个容易踩的点，unit 已按示例配置处理好：
+
+- **stats 目录**：`ProtectSystem=strict` 下 `/run` 只读，而 `ReadWritePaths=` 指向
+  不存在的目录会让整个 unit 启动失败（226/NAMESPACE）。`/run/rcache` 由随 unit 安装的
+  `tmpfiles.d` 片段在开机时创建，所有实例共享。
+- **journal 路径**：来自配置文件，示例用的 `/var/lib/rcache` 已加入 `ReadWritePaths=`
+  （带 `-` 前缀，目录不存在时跳过而不是让 unit 起不来）。journal 放别处时，记得把对应
+  目录加进 `ReadWritePaths=`（drop-in：`systemctl edit rcache@0`）。
+- **origin 设备**：没有配置 `DeviceAllow=` 白名单。一旦写了任何 `DeviceAllow=` 条目，
+  device cgroup 就变成白名单，而模板无法预知各实例的 origin 设备（路径模式也不支持
+  通配符，ublk 块设备的主设备号还是动态分配的），白名单反而会把 origin 挡在外面。
+  默认 `DevicePolicy=auto` 放行所有设备；想进一步收紧可按 unit 内注释加 drop-in。
 
 ## 基准测试
 

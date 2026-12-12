@@ -1,0 +1,10 @@
+# Runtime directory for rcache stats files (/run/rcache/<id>.stats), shared by
+# all rcache@ instances. Created at boot by systemd-tmpfiles-setup.service,
+# i.e. before the units start.
+#
+# Why this exists: rcache@.service runs with ProtectSystem=strict, which makes
+# /run read-only, and a ReadWritePaths= entry pointing at a missing directory
+# fails unit startup (226/NAMESPACE). The directory therefore has to pre-exist
+# the service; cleaning it up on unit stop is not an option because instances
+# share it.
+d /run/rcache 0755 root root -

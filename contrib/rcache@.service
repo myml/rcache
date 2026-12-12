@@ -22,7 +22,13 @@ Before=shutdown.target
 
 [Service]
 Type=simple
-ExecStartPre=/usr/bin/install -d -m 0755 /run/rcache
+# /run/rcache (stats files) is created at boot by the tmpfiles.d fragment
+# installed next to this unit. ProtectSystem=strict makes /run read-only,
+# and a ReadWritePaths= entry for a missing directory fails the whole unit,
+# so the directory must pre-exist; the best-effort mkdir below covers systems
+# where tmpfiles.d did not run (then stats publishing degrades, the cache
+# itself keeps working).
+ExecStartPre=-/usr/bin/install -d -m 0755 /run/rcache
 ExecStart=/usr/sbin/rcache run --config /etc/rcache/%i.toml
 # rcache drains the journal on SIGTERM but keeps serving a mounted filesystem,
 # so give it room; the real teardown is `rcache stop`.
@@ -36,10 +42,25 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-ReadWritePaths=/run/rcache
+# Stats files live in /run/rcache; the journal path comes from the config and
+# the sample uses /var/lib/rcache. The "-" prefix skips an entry whose
+# directory does not exist -- without it a missing directory fails namespace
+# setup (226/NAMESPACE) before the service ever starts.
+ReadWritePaths=-/run/rcache
+ReadWritePaths=-/var/lib/rcache
 ReadOnlyPaths=/etc/rcache
-DeviceAllow=/dev/ublk-control rw
-DeviceAllow=/dev/ublkb* rw
+# No DeviceAllow= whitelist on purpose: once any DeviceAllow= entry exists,
+# the device cgroup becomes a whitelist, and this template cannot name the
+# entries it needs -- the origin device is only known from the per-instance
+# TOML (and path patterns take no wildcards), and ublk block devices use a
+# dynamically allocated major. With no entries, DevicePolicy=auto (the
+# default) allows all devices, which is what a block cache needs. To tighten
+# this further for a known setup, add a drop-in, e.g.:
+#
+#   systemctl edit rcache@0
+#   [Service]
+#   DeviceAllow=/dev/sdb rw
+#   DeviceAllow=/dev/ublk-control rw
 
 [Install]
 WantedBy=multi-user.target

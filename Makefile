@@ -10,6 +10,7 @@ SBINDIR     ?= $(PREFIX)/sbin
 SYSTEMD     ?= $(PREFIX)/lib/systemd/system
 CONFDIR     ?= /etc/rcache
 MODPROBE    ?= $(PREFIX)/lib/modules-load.d
+TMPFILES    ?= $(PREFIX)/lib/tmpfiles.d
 
 BIN         := target/release/rcache
 
@@ -46,6 +47,8 @@ install: build
 	fi
 	install -d -m 0755 $(DESTDIR)$(MODPROBE)
 	echo "ublk_drv" > $(DESTDIR)$(MODPROBE)/rcache.conf
+	install -d -m 0755 $(DESTDIR)$(TMPFILES)
+	install -m 0644 contrib/rcache.tmpfiles $(DESTDIR)$(TMPFILES)/rcache.conf
 	@if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload || true; fi
 	@echo
 	@echo "next: edit $(CONFDIR)/0.toml, then"
@@ -56,4 +59,5 @@ uninstall:
 	rm -f $(DESTDIR)$(SBINDIR)/rcache
 	rm -f $(DESTDIR)$(SYSTEMD)/rcache@.service
 	rm -f $(DESTDIR)$(MODPROBE)/rcache.conf
+	rm -f $(DESTDIR)$(TMPFILES)/rcache.conf
 	@echo "config in $(CONFDIR) left in place; remove it manually if unwanted"
